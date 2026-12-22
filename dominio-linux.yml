@@ -1,6 +1,6 @@
 ---
 - name: Unir Ubuntu a Active Directory
-  hosts: linux_ad
+  hosts: todas_las_vms
   become: true
   gather_facts: true
   serial: 1
