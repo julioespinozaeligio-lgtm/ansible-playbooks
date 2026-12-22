@@ -59,6 +59,23 @@
           - "_ldap._tcp.dc._msdcs.{{ ad_domain }}"
       changed_when: false
 
+    - name: Verificar puertos hacia el dominio (DNS, Kerberos, LDAP, SMB, kpasswd)
+      ansible.builtin.wait_for:
+        host: "{{ ad_domain }}"
+        port: "{{ item }}"
+        timeout: 5
+      loop: [53, 88, 389, 445, 464]
+      register: ad_ports
+      ignore_errors: true
+
+    - name: Detener si algun puerto esta bloqueado
+      ansible.builtin.fail:
+        msg: >-
+          Puertos sin respuesta hacia {{ ad_domain }}:
+          {{ ad_ports.results | selectattr('failed', 'defined') | selectattr('failed') | map(attribute='item') | list }}.
+          Revisar reglas del FortiGate entre {{ ansible_host }} y los controladores de dominio.
+      when: ad_ports.results | selectattr('failed', 'defined') | selectattr('failed') | list | length > 0
+
     - name: Comprobar sincronizacion de hora
       ansible.builtin.command:
         argv:
@@ -151,7 +168,7 @@
       ansible.builtin.command:
         argv: >-
           {{
-            ['realm', 'join', '-U', ad_join_user, ad_domain]
+            ['realm', 'join', '-v', '-U', ad_join_user, ad_domain]
             +
             (
               ['--computer-ou=' ~ ad_computer_ou]
@@ -160,10 +177,19 @@
             )
           }}
         stdin: "{{ vault_ad_join_password }}"
+      register: ad_join
+      failed_when: false
       when: >-
         (ad_domain | lower) not in
         (ad_existing_realms.stdout_lines | map('lower') | list)
       no_log: true
+
+    - name: Mostrar error de la union (sin contraseña)
+      ansible.builtin.fail:
+        msg: "{{ ((ad_join.stderr | default('') ~ '\n' ~ ad_join.stdout | default('')).splitlines() | select | list)[-20:] }}"
+      when:
+        - ad_join is not skipped
+        - ad_join.rc != 0
 
     - name: Configurar SSSD
       ansible.builtin.copy:
