@@ -17,8 +17,9 @@
     # Vacio utiliza el contenedor predeterminado de Active Directory.
     ad_computer_ou: ""
 
-    ad_grupo_acceso: grp-linux-acceso@bnextadrds.com
-    ad_grupo_admins: grp-linux-admins@bnextadrds.com
+    # Nombres cortos (use_fully_qualified_names = False), igual que vmbimbosp05
+    ad_grupo_acceso: grp-linux-acceso
+    ad_grupo_admins: grp-linux-admins
 
     localadmin_user: localadmin
 
@@ -190,15 +191,19 @@
           access_provider = simple
           simple_allow_groups = {{ ad_grupo_acceso }}
 
-          cache_credentials = False
-          krb5_store_password_if_offline = False
+          cache_credentials = True
+          krb5_store_password_if_offline = True
 
           default_shell = /bin/bash
           ldap_id_mapping = True
-          use_fully_qualified_names = True
-          fallback_homedir = /home/%u@%d
+          use_fully_qualified_names = False
+          fallback_homedir = /home/%u
 
+          # Puerto 3268 (Global Catalog) bloqueado hacia el DC
           ad_enable_gc = False
+
+          # Llave SSH guardada en AD
+          ldap_user_extra_attrs = altSecurityIdentities:altSecurityIdentities
           ldap_user_ssh_public_key = altSecurityIdentities
       notify: Reiniciar sssd
 
@@ -349,16 +354,16 @@
           - "SSH: solo llave publica."
           - "Acceso AD: {{ ad_grupo_acceso }}"
           - "Sudo AD: {{ ad_grupo_admins }}"
-          - "Usuario AD: usuario@{{ ad_domain }}"
+          - "Usuario AD: usuario (nombre corto, sin @dominio)"
           - "Cuenta local de emergencia: {{ localadmin_user }}"
           - "No se reinicio el servidor."
 
   handlers:
     - name: Reiniciar sssd
-      ansible.builtin.systemd_service:
-        name: sssd
-        enabled: true
-        state: restarted
+      ansible.builtin.shell: |
+        systemctl stop sssd
+        rm -f /var/lib/sss/db/*
+        systemctl enable --now sssd
 
     - name: Recargar ssh
       ansible.builtin.service:
