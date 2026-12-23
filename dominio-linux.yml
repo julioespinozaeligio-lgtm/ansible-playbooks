@@ -1,5 +1,3 @@
-Dominio linux
- · YML
 ---
 - name: Unir Ubuntu a Active Directory
   hosts: todas_las_vms
