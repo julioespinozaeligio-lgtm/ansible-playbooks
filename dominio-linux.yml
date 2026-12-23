@@ -1,35 +1,42 @@
+Dominio linux
+ · YML
 ---
 - name: Unir Ubuntu a Active Directory
   hosts: todas_las_vms
   become: true
   gather_facts: true
   serial: 1
-
+ 
   vars:
     ansible_remote_tmp: /tmp
-
+ 
     ad_domain: bnextadrds.com
     ad_realm: BNEXTADRDS.COM
-
+ 
+    # DNS de los controladores de dominio. Las consultas de *.bnextadrds.com
+    # se envian SOLO a estos servidores (evita que resolved use 8.8.8.8).
+    ad_dns_servers:
+      - 172.30.27.35
+ 
     # Cuenta de AD con permisos para unir equipos al dominio.
     ad_join_user: jespinoza
-
+ 
     # Vacio utiliza el contenedor predeterminado de Active Directory.
     ad_computer_ou: ""
-
+ 
     # Nombres cortos (use_fully_qualified_names = False), igual que vmbimbosp05
     ad_grupo_acceso: grp-linux-acceso
     ad_grupo_admins: grp-linux-admins
-
+ 
     localadmin_user: localadmin
-
+ 
     # Llave PUBLICA de emergencia tomada de tu archivo original.
     # Debes conservar la llave privada correspondiente.
     localadmin_keys:
       - >-
         ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQDG893MHbsSDKa2ZK8qc2vr1hAekUQ9tgT4y9TTNhtVn9qHqsRT8/bciqKRiw0A6YMIg1BYch6tZwUfyDeHZx1lyuVvq2XO5BeLBgJA7va7qApJX3jp9NxycffpxL3+pmXKYYtr4gHQ500KGtUgGW+GH6f1q8vhupv2GeIieFbbBSW6tyoO71X1HkulImmVmQQ2qhiWTTmHQmlCacKcYu757YYJcrqrioSe7SxMbuCLAq8bBi3CU87D1HZMAsXkWIbDtz7cL+t2C4svGLXbrHi5vApxr8nu0fowqpjP8r7Y34G2SG2FwWFLXrCm99NYejY2jl8eJ3Y51Mpn/MzRajIx0bIKEqsOOKXLGNQPBAmsib0YSsdAFfpoyhd7AwhNABcw9ZNxtshFR9LLE6VitsCpLbHMB3YXgL0sUCfVczYTLykvZWW89R8otKdFbalxpit3Fz+wQkHtehBFA1xh2nYu7K4Wwm8gBq6RgdjQN6Oic006fBf2ZYoXZkAPOgLCG0jMTb05YDejPUHCKmn5dTFoFbruRlsuqwLD0z/eGqNQSePEmXqVbvqguW102RHXZQNTmH5U8LN6kvFeCaWPA4TlG3PpeprcNLWdaNQsgY3NPr2KP+wM938sdzb1LMM3/Vei7kcLpeb8XMW+o0nIViDuLQxD4Ssx4qV61PO/gz4iUQ==
         jespinoza@vmbnexttx98
-
+ 
   tasks:
     - name: Validar Ubuntu 24.04 y systemd
       ansible.builtin.assert:
@@ -38,7 +45,7 @@
           - ansible_facts.distribution_version == "24.04"
           - ansible_facts.service_mgr == "systemd"
         fail_msg: "Este playbook requiere Ubuntu 24.04 con systemd."
-
+ 
     - name: Verificar secretos requeridos
       ansible.builtin.assert:
         that:
@@ -48,7 +55,34 @@
           Configurar vault_ad_join_password y vault_localadmin_hash
           como variables secretas de Ansible en Semaphore.
       no_log: true
-
+ 
+    - name: Crear directorio de configuracion de systemd-resolved
+      ansible.builtin.file:
+        path: /etc/systemd/resolved.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+ 
+    - name: Enviar consultas del dominio siempre a los DC
+      ansible.builtin.copy:
+        dest: /etc/systemd/resolved.conf.d/bnext-ad.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Administrado por Ansible
+          [Resolve]
+          DNS={{ ad_dns_servers | join(' ') }}
+          Domains=~{{ ad_domain }}
+      register: ad_resolved
+ 
+    - name: Reiniciar systemd-resolved si cambio
+      ansible.builtin.systemd_service:
+        name: systemd-resolved
+        state: restarted
+      when: ad_resolved is changed
+ 
     - name: Verificar resolucion DNS de los controladores de dominio
       ansible.builtin.command:
         argv:
@@ -58,7 +92,7 @@
           - SRV
           - "_ldap._tcp.dc._msdcs.{{ ad_domain }}"
       changed_when: false
-
+ 
     - name: Verificar puertos hacia el dominio (DNS, Kerberos, LDAP, SMB, kpasswd)
       ansible.builtin.wait_for:
         host: "{{ ad_domain }}"
@@ -67,7 +101,7 @@
       loop: [53, 88, 389, 445, 464]
       register: ad_ports
       ignore_errors: true
-
+ 
     - name: Detener si algun puerto esta bloqueado
       ansible.builtin.fail:
         msg: >-
@@ -75,7 +109,7 @@
           {{ ad_ports.results | selectattr('failed', 'defined') | selectattr('failed') | map(attribute='item') | list }}.
           Revisar reglas del FortiGate entre {{ ansible_host }} y los controladores de dominio.
       when: ad_ports.results | selectattr('failed', 'defined') | selectattr('failed') | list | length > 0
-
+ 
     - name: Comprobar sincronizacion de hora
       ansible.builtin.command:
         argv:
@@ -87,14 +121,14 @@
       register: ad_ntp
       changed_when: false
       failed_when: ad_ntp.stdout | trim != "yes"
-
+ 
     - name: Configurar realm predeterminado para Kerberos
       ansible.builtin.debconf:
         name: krb5-config
         question: krb5-config/default_realm
         value: "{{ ad_realm }}"
         vtype: string
-
+ 
     - name: Instalar paquetes requeridos
       ansible.builtin.apt:
         name:
@@ -119,7 +153,7 @@
       until: ad_packages is succeeded
       retries: 3
       delay: 15
-
+ 
     - name: Crear cuenta local de emergencia
       ansible.builtin.user:
         name: "{{ localadmin_user }}"
@@ -130,7 +164,7 @@
         create_home: true
         shell: /bin/bash
       no_log: true
-
+ 
     - name: Crear directorio SSH de emergencia
       ansible.builtin.file:
         path: "/home/{{ localadmin_user }}/.ssh"
@@ -138,7 +172,7 @@
         owner: "{{ localadmin_user }}"
         group: "{{ localadmin_user }}"
         mode: "0700"
-
+ 
     - name: Configurar llaves publicas de emergencia
       ansible.builtin.copy:
         dest: "/home/{{ localadmin_user }}/.ssh/authorized_keys"
@@ -147,12 +181,12 @@
         group: "{{ localadmin_user }}"
         mode: "0600"
         backup: true
-
+ 
     - name: Consultar dominios configurados
       ansible.builtin.command: realm list --name-only
       register: ad_existing_realms
       changed_when: false
-
+ 
     - name: Evitar modificar un servidor unido a otro dominio
       ansible.builtin.assert:
         that:
@@ -163,7 +197,7 @@
             | list
             | length == 0
         fail_msg: "El servidor tiene otro dominio configurado."
-
+ 
     - name: Unir servidor al dominio
       ansible.builtin.command:
         argv: >-
@@ -183,14 +217,14 @@
         (ad_domain | lower) not in
         (ad_existing_realms.stdout_lines | map('lower') | list)
       no_log: true
-
+ 
     - name: Mostrar error de la union (sin contraseña)
       ansible.builtin.fail:
         msg: "{{ ((ad_join.stderr | default('') ~ '\n' ~ ad_join.stdout | default('')).splitlines() | select | list)[-20:] }}"
       when:
         - ad_join is not skipped
         - ad_join.rc != 0
-
+ 
     - name: Configurar SSSD
       ansible.builtin.copy:
         dest: /etc/sssd/sssd.conf
@@ -204,39 +238,42 @@
           domains = {{ ad_domain }}
           config_file_version = 2
           services = nss, pam, ssh
-
+ 
           [domain/{{ ad_domain }}]
           id_provider = ad
           auth_provider = ad
           chpass_provider = ad
-
+ 
           ad_domain = {{ ad_domain }}
           krb5_realm = {{ ad_realm }}
           realmd_tags = manages-system joined-with-adcli
-
+ 
           access_provider = simple
           simple_allow_groups = {{ ad_grupo_acceso }}
-
+ 
           cache_credentials = True
           krb5_store_password_if_offline = True
-
+ 
           default_shell = /bin/bash
           ldap_id_mapping = True
           use_fully_qualified_names = False
           fallback_homedir = /home/%u
-
+ 
           # Puerto 3268 (Global Catalog) bloqueado hacia el DC
           ad_enable_gc = False
-
+ 
+          # Cambios de grupos y llaves en AD visibles en maximo 10 minutos
+          entry_cache_timeout = 600
+ 
           # Llave SSH guardada en AD
           ldap_user_extra_attrs = altSecurityIdentities:altSecurityIdentities
           ldap_user_ssh_public_key = altSecurityIdentities
       notify: Reiniciar sssd
-
+ 
     - name: Validar configuracion de SSSD
       ansible.builtin.command: sssctl config-check
       changed_when: false
-
+ 
     - name: Habilitar PAM de SSSD y creacion automatica de home
       ansible.builtin.command:
         argv:
@@ -248,7 +285,7 @@
       environment:
         DEBIAN_FRONTEND: noninteractive
       changed_when: false
-
+ 
     - name: Configurar sudo con contraseña del usuario de AD
       ansible.builtin.copy:
         dest: /etc/sudoers.d/99-bnext-ad-admins
@@ -260,20 +297,33 @@
         content: |
           Defaults:%{{ ad_grupo_admins }} authenticate, !rootpw, !targetpw, !runaspw
           %{{ ad_grupo_admins }} ALL=(ALL:ALL) PASSWD: ALL
-
+ 
     - name: Validar configuracion completa de sudo
       ansible.builtin.command: /usr/sbin/visudo -c
       changed_when: false
-
+ 
     - name: Aplicar cambios pendientes de SSSD
       ansible.builtin.meta: flush_handlers
-
+ 
     - name: Asegurar SSSD activo y habilitado
       ansible.builtin.systemd_service:
         name: sssd
         state: started
         enabled: true
-
+ 
+    - name: Verificar que SSSD esta Online con el dominio
+      ansible.builtin.command:
+        argv:
+          - sssctl
+          - domain-status
+          - -o
+          - "{{ ad_domain }}"
+      register: ad_online
+      changed_when: false
+      retries: 6
+      delay: 5
+      until: "'Online status: Online' in ad_online.stdout"
+ 
     - name: Verificar confianza del equipo con AD
       ansible.builtin.command:
         argv:
@@ -281,7 +331,7 @@
           - testjoin
           - "--domain={{ ad_domain }}"
       changed_when: false
-
+ 
     - name: Verificar grupos de AD
       ansible.builtin.command:
         argv:
@@ -296,7 +346,7 @@
       until: ad_group_check.rc == 0
       retries: 6
       delay: 5
-
+ 
     - name: Configurar SSH exclusivamente por llave
       block:
         - name: Instalar configuracion SSH para AD
@@ -319,14 +369,14 @@
               AuthorizedKeysCommandUser nobody
           register: ad_ssh_file
           notify: Recargar ssh
-
+ 
         - name: Validar configuracion efectiva antes de recargar SSH
           ansible.builtin.shell: |
             set -eu
-
+ 
             /usr/sbin/sshd -t
             config=$(/usr/sbin/sshd -T)
-
+ 
             for linea in \
               'pubkeyauthentication yes' \
               'authenticationmethods publickey' \
@@ -335,7 +385,7 @@
               'usepam yes' \
               'authorizedkeyscommand /usr/bin/sss_ssh_authorizedkeys' \
               'authorizedkeyscommanduser nobody'; do
-
+ 
               if ! printf '%s\n' "$config" | grep -Fx "$linea" >/dev/null; then
                 echo "Configuracion efectiva inesperada: $linea"
                 echo "Revisar Include y precedencia de configuracion SSH."
@@ -343,7 +393,7 @@
               fi
             done
           changed_when: false
-
+ 
       rescue:
         - name: Restaurar configuracion SSH anterior
           ansible.builtin.copy:
@@ -354,7 +404,7 @@
             group: root
             mode: "0644"
           when: ad_ssh_file.backup_file is defined
-
+ 
         - name: Retirar archivo nuevo si no existia anteriormente
           ansible.builtin.file:
             path: /etc/ssh/sshd_config.d/10-ad.conf
@@ -362,36 +412,38 @@
           when:
             - ad_ssh_file is changed
             - ad_ssh_file.backup_file is not defined
-
+ 
         - name: Detener configuracion sin recargar SSH
           ansible.builtin.fail:
             msg: >-
               La validacion SSH fallo. Se intento restaurar el archivo
               anterior y no se recargo SSH. Revisar el error previo.
-
+ 
     - name: Aplicar configuracion SSH validada
       ansible.builtin.meta: flush_handlers
-
+ 
     - name: Mostrar resultado
       ansible.builtin.debug:
         msg:
           - "Servidor: {{ ansible_host }}"
           - "Dominio: {{ ad_domain }}"
           - "SSH: solo llave publica."
+          - "DNS del dominio: {{ ad_dns_servers | join(', ') }}"
           - "Acceso AD: {{ ad_grupo_acceso }}"
           - "Sudo AD: {{ ad_grupo_admins }}"
           - "Usuario AD: usuario (nombre corto, sin @dominio)"
           - "Cuenta local de emergencia: {{ localadmin_user }}"
           - "No se reinicio el servidor."
-
+ 
   handlers:
     - name: Reiniciar sssd
       ansible.builtin.shell: |
         systemctl stop sssd
         rm -f /var/lib/sss/db/*
         systemctl enable --now sssd
-
+ 
     - name: Recargar ssh
       ansible.builtin.service:
         name: ssh
         state: reloaded
+ 
